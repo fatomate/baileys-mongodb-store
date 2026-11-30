@@ -14,6 +14,11 @@ import { retryWithBackoff } from './connectionRetry'
 import { errorKind, reportBurst } from './burstLog'
 import type { BaileysLIDMappingStore, BaileysLIDMapping } from './lidCompatibility'
 
+/** WAB-815: what a LID mapping write did. 'kept' means an ownership rule refused the pair; nothing changed. */
+export type LidWriteOutcome = 'stored' | 'kept' | 'failed'
+/** Internal: 'phone' is a 'kept' whose reason is that the phone already holds another LID. */
+type LidWriteResult = LidWriteOutcome | 'phone'
+
 export interface LidMapping {
     instanceId: string
     lid: string
@@ -118,6 +123,10 @@ export class LidHandler {
     private static readonly PHONE_JID_PATTERN = /(@s\.whatsapp\.net|@c\.us)$/
     // WAB-1275: one ownership write per LID at a time in this process
     private lidLocks: Map<string, Promise<void>> = new Map()
+    // WAB-815: one write per phone at a time in this process, always taken inside the LID lock
+    private phoneLocks: Map<string, Promise<void>> = new Map()
+    // WAB-815: rows read per phone ownership query; a read with more rows proves nothing and counts as held
+    private static readonly PHONE_ROWS_READ = 10
     // WAB-1275: in-flight lookups per cache key; a write marks them stale so they do not cache old reads
     private lookupFences: Map<string, Set<LookupFence>> = new Map()
     // WAB-1275: cache keys with an ownership write in progress; a lookup that starts then never caches
@@ -293,18 +302,89 @@ export class LidHandler {
     }
 
     private async withLidLock<T>(lid: string, operation: () => Promise<T>): Promise<T> {
-        const previous = this.lidLocks.get(lid) ?? Promise.resolve()
+        return this.withLock(this.lidLocks, lid, operation)
+    }
+
+    private async withPhoneLock<T>(phone: string, operation: () => Promise<T>): Promise<T> {
+        return this.withLock(this.phoneLocks, phone, operation)
+    }
+
+    private async withLock<T>(locks: Map<string, Promise<void>>, key: string, operation: () => Promise<T>): Promise<T> {
+        const previous = locks.get(key) ?? Promise.resolve()
         let release!: () => void
         const done = new Promise<void>(resolve => { release = resolve })
         const current = previous.then(() => done)
-        this.lidLocks.set(lid, current)
+        locks.set(key, current)
         await previous
         try {
             return await operation()
         } finally {
             release()
-            if (this.lidLocks.get(lid) === current) this.lidLocks.delete(lid)
+            if (locks.get(key) === current) locks.delete(key)
         }
+    }
+
+    /**
+     * WAB-815: the contacts backfill of lidMappings (insert only, never replaces a row) under the same phone rule as a
+     * write: a phone that holds another LID gets no row. It takes no lock, because a lookup must not wait for a write in
+     * progress (WAB-1275). shortcut: a race with a write for the same phone can still add a second row; the backend
+     * analytics excludes such a contact. Upgrade to an atomic per-phone claim if duplicates keep appearing.
+     */
+    private async backfillMappingFromContact(lid: string, phoneNumber: string, label: string): Promise<void> {
+        const mappings = this.lidMappingsCollection
+        if (!mappings) return
+        const instanceId = this.instanceId
+        try {
+            if (await this.phoneHoldsOtherLid(phoneNumber, lid)) {
+                reportBurst(LidHandler.KEPT_LABEL, 'phone')
+                return
+            }
+            const now = new Date()
+            await mappings.updateOne(
+                { instanceId, lid },
+                { $setOnInsert: { instanceId, lid, phoneNumber, firstSeen: now, updatedAt: now } },
+                { upsert: true }
+            )
+        } catch (err) {
+            console.debug(`[LidHandler] Failed to backfill lidMappings from contacts${label}:`, (err as any)?.message)
+        }
+    }
+
+    /** WAB-815: the phone in every stored spelling: JID, c.us and digits only. */
+    private static phoneSpellings(phone: string): string[] {
+        const digits = phone.split('@')[0].split(':')[0]
+        return [`${digits}@s.whatsapp.net`, `${digits}@c.us`, digits]
+    }
+
+    /** WAB-815: the user part of a stored LID (`<user>@lid`, `<user>:<device>@lid` or bare), or null. */
+    private static lidUser(value: unknown): string | null {
+        if (typeof value !== 'string') return null
+        const match = /^([^@:\s]+)(?::\d+)?(?:@lid)?$/.exec(value.trim())
+        return match ? match[1] : null
+    }
+
+    /**
+     * WAB-815: true when the store gives `phone` a LID other than `lid`, in contacts (`id`) or in lidMappings, under any
+     * phone spelling. Both fields are indexed by the store; legacy `contacts.jid` is not read, because the store creates
+     * no index for it. A read that has more rows than it inspects proves nothing about the rest, so it counts as another LID.
+     */
+    private async phoneHoldsOtherLid(phone: string, lid: string): Promise<boolean> {
+        const instanceId = this.instanceId
+        const spellings = LidHandler.phoneSpellings(phone)
+        const limit = LidHandler.PHONE_ROWS_READ + 1
+        const projection = { _id: 0, lid: 1 }
+        const reads = await Promise.all([
+            this.runOperation(() => this.contactsCollection!.find({ instanceId, id: { $in: spellings } }, { projection }).limit(limit).toArray()),
+            this.lidMappingsCollection
+                ? this.runOperation(() => this.lidMappingsCollection!.find({ instanceId, phoneNumber: { $in: spellings } }, { projection }).limit(limit).toArray())
+                : Promise.resolve([] as Array<{ lid?: string }>),
+        ])
+        if (reads.some((rows) => rows.length > LidHandler.PHONE_ROWS_READ)) return true
+        const own = LidHandler.lidUser(lid)
+        return reads.flat().some((row: any) => {
+            const other = LidHandler.lidUser(row?.lid)
+            return other !== null && other !== own
+        })
     }
 
     private asPhoneJid(jid: string | null | undefined): string | null {
@@ -653,7 +733,7 @@ export class LidHandler {
      * caches the new pair through the Redis-side fence (LID_CACHE_SCRIPTS).
      * An authoritative mapping write is the cutover and is kept if a later step fails.
      */
-    async storeLidMapping(lid: string, phoneNumber: string, pushName?: string, options: { authoritative?: boolean } = {}): Promise<void> {
+    async storeLidMapping(lid: string, phoneNumber: string, pushName?: string, options: { authoritative?: boolean } = {}): Promise<LidWriteOutcome> {
         if (!this.isConnected()) {
             console.debug('[LidHandler] Cannot store LID mapping - database not connected')
             // Still update cache if enabled
@@ -665,12 +745,12 @@ export class LidHandler {
                     this.cache.set(`phone:${this.instanceId}:${normalizedPhone}`, normalizedLid)
                 }
             }
-            return
+            return 'failed'
         }
         
         if (!this.contactsCollection) {
             console.warn('LidHandler not initialized with contacts collection')
-            return
+            return 'failed'
         }
         
         // Normalize JIDs for storage
@@ -678,29 +758,37 @@ export class LidHandler {
         const normalizedPhone = normalizeJidForStorage(phoneNumber)
         
         // Validate inputs
-        if (!normalizedLid || !normalizedPhone) return
-        if (!this.isLidFormat(normalizedLid)) return
-        if (!isPhoneNumberFormat(normalizedPhone)) return
+        if (!normalizedLid || !normalizedPhone) return 'failed'
+        if (!this.isLidFormat(normalizedLid)) return 'failed'
+        if (!isPhoneNumberFormat(normalizedPhone)) return 'failed'
         
         // Prevent storing LID->LID mappings (this is invalid)
         if (normalizedLid === normalizedPhone) {
             console.warn(`[LidHandler] Attempted to store invalid LID->LID mapping: [redacted] -> [redacted]`)
-            return
+            return 'failed'
         }
         
         // Additional check: both shouldn't be LID format
         if (this.isLidFormat(normalizedPhone)) {
             console.warn(`[LidHandler] Attempted to store LID as phone number: [redacted] -> [redacted]`)
-            return
+            return 'failed'
         }
 
         const cleanedPushName = (typeof pushName === 'string' ? pushName.trim() : '') || undefined
-        await this.withLidLock(normalizedLid, () =>
+        const result = await this.withLidLock(normalizedLid, () =>
             this.writeLidOwnership(normalizedLid, normalizedPhone, cleanedPushName, options.authoritative === true)
         )
+        return result === 'phone' ? 'kept' : result
     }
 
-    private async writeLidOwnership(lid: string, phone: string, pushName: string | undefined, authoritative: boolean): Promise<void> {
+    // WAB-815: the caller holds the LID lock; the phone lock is taken inside it, never the other way round.
+    // shortcut: the phone rule holds within one handler; two handlers of one account racing for one phone (briefly, at a
+    // reconnect) can still add a second row, which the backend analytics excludes. Upgrade to an atomic Mongo claim if needed.
+    private async writeLidOwnership(lid: string, phone: string, pushName: string | undefined, authoritative: boolean): Promise<LidWriteResult> {
+        return this.withPhoneLock(canonicalPhoneJid(phone) ?? phone, () => this.writeLidOwnershipLocked(lid, phone, pushName, authoritative))
+    }
+
+    private async writeLidOwnershipLocked(lid: string, phone: string, pushName: string | undefined, authoritative: boolean): Promise<LidWriteResult> {
         const instanceId = this.instanceId
         // WAB-978: read the handles inside each attempt; a reconnect re-initializes them
         const contacts = () => this.contactsCollection!
@@ -727,13 +815,19 @@ export class LidHandler {
 
             if (!authoritative && (holderIsOwner || mappingOwner)) {
                 reportBurst(LidHandler.KEPT_LABEL, holderIsOwner ? 'contact' : 'mapping')
-                return
+                return 'kept'
             }
 
             const setPushName = !!pushName && target?.pushName !== pushName
             const contactDone = target?.lid === lid && !setPushName
             const mappingDone = mappedPhone === phone
-            if (contactDone && mappingDone) return
+            if (contactDone && mappingDone) return 'stored'
+
+            // WAB-815: a phone keeps its first LID. No write, ordinary or authoritative, gives it a second one.
+            if (await this.phoneHoldsOtherLid(phone, lid)) {
+                reportBurst(LidHandler.KEPT_LABEL, 'phone')
+                return 'phone'
+            }
 
             for (const displaced of [contactOwner, mappingOwner]) {
                 if (displaced && isPhoneNumberFormat(displaced)) touchedKeys.push(this.getRedisKey('phone', normalizeJidForStorage(displaced)))
@@ -760,7 +854,7 @@ export class LidHandler {
                     // Another writer stored a different phone for this LID after our checks
                     if (!authoritative && e?.code === 11000) {
                         reportBurst(LidHandler.KEPT_LABEL, 'mapping')
-                        return
+                        return 'kept'
                     }
                     throw e
                 }
@@ -815,6 +909,7 @@ export class LidHandler {
 
             // No cache publication here: the next lookup caches the new pair through the fence
             console.log(`[LidHandler] Stored mapping in contacts: [redacted] -> [redacted]`)
+            return 'stored'
         } catch (error) {
             const insertedId = insertedMappingId
             // An authoritative mapping write is the cutover and stays. An ordinary write removes the row
@@ -825,6 +920,7 @@ export class LidHandler {
             }
             // WAB-978: one summary line per burst instead of one line per write
             reportBurst('[LidHandler] Failed to store LID mapping', errorKind(error))
+            return 'failed'
         } finally {
             // A lookup that ran during this write must not cache what it read
             if (invalidated) {
@@ -978,37 +1074,7 @@ export class LidHandler {
                     }
 
                     if (phoneNumber && this.lidMappingsCollection && foundInContacts) {
-                        const now = new Date()
-                        try {
-                            const result = await this.lidMappingsCollection.updateOne(
-                                { instanceId: this.instanceId, lid: normalizedLid },
-                                {
-                                    $setOnInsert: {
-                                        instanceId: this.instanceId,
-                                        lid: normalizedLid,
-                                        phoneNumber,
-                                        firstSeen: now,
-                                        updatedAt: now
-                                    }
-                                },
-                                { upsert: true }
-                            )
-
-                            if (result.matchedCount > 0 && result.upsertedCount === 0 && process.env.DEBUG_LID === 'true') {
-                                const existing = await this.lidMappingsCollection.findOne(
-                                    { instanceId: this.instanceId, lid: normalizedLid },
-                                    { projection: { phoneNumber: 1 } }
-                                )
-                                if (existing && existing.phoneNumber !== phoneNumber) {
-                                    console.debug(
-                                        `[LidHandler] Skipping lidMappings update for ${normalizedLid}; ` +
-                                        `existing phone ${existing.phoneNumber}, candidate ${phoneNumber}`
-                                    )
-                                }
-                            }
-                        } catch (err) {
-                            console.debug('[LidHandler] Failed to backfill lidMappings from contacts:', (err as any)?.message)
-                        }
+                        await this.backfillMappingFromContact(normalizedLid, phoneNumber, '')
                     }
 
                     return phoneNumber
@@ -1119,37 +1185,7 @@ export class LidHandler {
                     }
 
                     if (lid && this.lidMappingsCollection && foundInContacts) {
-                        const now = new Date()
-                        try {
-                            const result = await this.lidMappingsCollection.updateOne(
-                                { instanceId: this.instanceId, lid },
-                                {
-                                    $setOnInsert: {
-                                        instanceId: this.instanceId,
-                                        lid,
-                                        phoneNumber: normalizedPhone,
-                                        firstSeen: now,
-                                        updatedAt: now
-                                    }
-                                },
-                                { upsert: true }
-                            )
-
-                            if (result.matchedCount > 0 && result.upsertedCount === 0 && process.env.DEBUG_LID === 'true') {
-                                const existing = await this.lidMappingsCollection.findOne(
-                                    { instanceId: this.instanceId, lid },
-                                    { projection: { phoneNumber: 1 } }
-                                )
-                                if (existing && existing.phoneNumber !== normalizedPhone) {
-                                    console.debug(
-                                        `[LidHandler] Skipping lidMappings update for ${lid}; ` +
-                                        `existing phone ${existing.phoneNumber}, candidate ${normalizedPhone}`
-                                    )
-                                }
-                            }
-                        } catch (err) {
-                            console.debug('[LidHandler] Failed to backfill lidMappings from contacts (reverse):', (err as any)?.message)
-                        }
+                        await this.backfillMappingFromContact(lid, normalizedPhone, ' (reverse)')
                     }
 
                     return lid
@@ -1216,8 +1252,8 @@ export class LidHandler {
         }
         
         console.log(`[LidHandler] Successfully extracted mapping: [redacted] <-> [redacted]`)
-        await this.storeLidMapping(pair.lid, pair.phoneNumber)
-        return true
+        // WAB-815: true only when the store now gives the LID to the phone; a refused pair must not re-key messages
+        return (await this.storeLidMapping(pair.lid, pair.phoneNumber)) === 'stored'
     }
 
     /**
@@ -1542,8 +1578,7 @@ export class LidHandler {
                 lidInfo.phoneNumber = discoveredPhone
                 normalizedJid = discoveredPhone
                 // Outgoing message: do not persist pushName (it's our own display)
-                await this.storeLidMapping(lidInfo.lid, discoveredPhone)
-                mappingStored = true
+                mappingStored = (await this.storeLidMapping(lidInfo.lid, discoveredPhone)) === 'stored'
             } else {
                 // Try existing mapping as fallback
                 const existingPhone = await this.getPhoneNumberFromLid(lidInfo.lid)
@@ -1571,8 +1606,7 @@ export class LidHandler {
                 console.log(`[LidHandler] Storing mapping: [redacted] -> [redacted]`)
                 const fromMe = !!message.key?.fromMe
                 const pushName = !fromMe ? ((message as any)?.pushName || (message as any)?.verifiedBizName) : undefined
-                await this.storeLidMapping(lidInfo.lid, lidInfo.phoneNumber, pushName)
-                mappingStored = true
+                mappingStored = (await this.storeLidMapping(lidInfo.lid, lidInfo.phoneNumber, pushName)) === 'stored'
                 normalizedJid = lidInfo.phoneNumber
             }
         } 
@@ -1862,7 +1896,8 @@ export class LidHandler {
             } catch {
                 return 'unavailable'
             }
-            await this.writeLidOwnership(normalizedLid, normalizedPhone, undefined, false)
+            // WAB-815: the phone already holds another LID, so the pair was refused
+            if ((await this.writeLidOwnership(normalizedLid, normalizedPhone, undefined, false)) === 'phone') return 'kept'
             try {
                 const owners = await this.lookedUpLidOwners(normalizedLid, lidMatch[1])
                 if (owners.other(normalizedPhone)) return 'kept'
