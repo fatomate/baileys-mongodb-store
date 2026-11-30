@@ -317,6 +317,29 @@ describe('WAB-815 review round 1', () => {
     })
 })
 
+// Herdr review round 2 (R2-1, R1-4 legacy branch).
+describe('WAB-815 review round 2', () => {
+    test('R2-1: without a LID handler getMessage serves no message across JIDs, and the own JID still works', async () => {
+        const instanceId = newInstance()
+        await messages().insertOne({ instanceId, jid: L2, key: { id: 'g3', remoteJid: L2, fromMe: false }, message: { conversation: 'x' }, messageTimestamp: S })
+        const { store } = await make(instanceId, { lidHandler: undefined })
+        expect(await store.getMessage(P, 'g3')).toBeFalsy()
+        expect((await store.getMessage(L2, 'g3'))?.key?.id).toBe('g3')
+    })
+
+    test('R1-4: a refused legacy pair with a device-qualified LID is written once per message event', async () => {
+        const instanceId = newInstance()
+        await holdL1(instanceId)
+        const { ev } = await make(instanceId)
+        const spy = jest.spyOn(LidHandler.prototype, 'storeLidMapping')
+        ev.emit('messages.upsert', { type: 'notify', messages: [liveMessage('m5', { remoteJid: '987658002:5@lid', senderPn: P })] })
+        expect(await waitFor(async () => !!(await messages().findOne({ instanceId, 'key.id': 'm5' })))).toBe(true)
+        await settle()
+        expect(spy.mock.calls.filter(([, phoneArg]) => phoneArg === P)).toHaveLength(1)
+        expect(await lidsOf(instanceId)).toEqual([L1])
+    })
+})
+
 describe('WAB-815 keeps the existing ownership behavior', () => {
     test('lid-mapping.update still moves a LID from its owner to a phone that holds no LID', async () => {
         const instanceId = newInstance()

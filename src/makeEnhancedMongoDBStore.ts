@@ -39,7 +39,7 @@ import { TTLMonitor } from './utils/ttl'
 import { downloadMedia, downloadOfficialAPIMedia, cleanupOldMedia, getMediaStats, extractMediaInfo } from './utils/media'
 import { LidHandler } from './utils/lidHandler'
 import type { LidMapping } from './utils/lidHandler'
-import { areJidsEquivalent, isLidAndPhonePair, canonicalPhoneJid, resolveStorageIdentity, extractLidPhonePair } from './utils/jidUtils'
+import { areJidsEquivalent, isLidAndPhonePair, canonicalPhoneJid, resolveStorageIdentity, extractLidPhonePair, normalizeJidForStorage } from './utils/jidUtils'
 import { ConnectionManager, getConnectionManager } from './utils/connectionManager'
 import { retryWithBackoff, isRetryableError, RetryOptions, StoreClosedError } from './utils/connectionRetry'
 import { errorKind, reportBurst } from './utils/burstLog'
@@ -666,10 +666,13 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
     // skips its mapping write. The marker belongs to this store, is consumed by the first check,
     // and is cleared after the save, so hooks and later callers always store their mapping.
     const handlerStoredMapping = new WeakMap<object, string>()
+    // WAB-815: one spelling for the marker, so a device-qualified legacy LID matches the normalized pair it stores
+    const handlerMappingKey = (lid: string, phone: string): string =>
+        `${normalizeJidForStorage(lid)}|${canonicalPhoneJid(phone) ?? phone}`
     const consumeHandlerMapping = (message: object, lid: string, phone: string): boolean => {
         const marked = handlerStoredMapping.get(message)
         handlerStoredMapping.delete(message)
-        return marked === `${lid}|${phone}`
+        return marked === handlerMappingKey(lid, phone)
     }
 
     // Create access context for this instance
@@ -4800,6 +4803,12 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                             // Check if this is a LID-phone pair
                             else if (isLidAndPhonePair(foundJid, validJid)) {
                                 log(`Discovered LID-phone pair: ${foundJid} <-> ${validJid}`)
+                                // WAB-815: without a LID handler the pair cannot be verified, so the message is not served
+                                // for this JID. It stays findable under its own JID.
+                                if (!lidHandler) {
+                                    message = null
+                                    unverifiedPair = true
+                                }
                                 // Store the discovered mapping if we have a LID handler
                                 if (lidHandler) {
                                     const pair = extractLidPhonePair(foundJid, validJid)
@@ -6280,7 +6289,7 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
 
                             // Store the message with normalized JID
                             if (jid) {
-                                if (attempted) handlerStoredMapping.set(msg, `${attempted.lid}|${attempted.phone}`)
+                                if (attempted) handlerStoredMapping.set(msg, handlerMappingKey(attempted.lid, attempted.phone))
                                 try {
                                     await storeImpl.upsertMessage(jid, msg)
                                 } finally {
