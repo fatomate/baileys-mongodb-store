@@ -4706,7 +4706,7 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                 
                 // First try the standard query, with hint and time budget; try normalized JID first
                 let message: any = null
-                let refusedPair = false
+                let unverifiedPair = false
                 for (const tryJid of candidateJids) {
                     message = await withConnection(async () => 
                         collections.messages.findOne({
@@ -4805,12 +4805,12 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                                     const pair = extractLidPhonePair(foundJid, validJid)
                                     const outcome = pair ? await lidHandler.storeLidMapping(pair.lid, pair.phoneNumber) : 'failed'
                                     const stored = outcome === 'stored'
-                                    // WAB-815: a refused pair (the phone holds another LID) is not a verified identity link,
-                                    // so the message is not served for this JID and nothing is re-keyed.
-                                    if (outcome === 'kept') {
-                                        log(`LID-phone pair refused by the store, rejecting message`)
+                                    // WAB-815: only a stored pair is a verified identity link. A refused pair (another owner)
+                                    // or a failed write is not, so the message is not served for this JID and nothing is re-keyed.
+                                    if (outcome !== 'stored') {
+                                        log(`LID-phone pair not verified by the store, rejecting message`)
                                         message = null
-                                        refusedPair = true
+                                        unverifiedPair = true
                                     }
                                     
                                     // If mapping was successfully stored, update existing messages with LID format
@@ -4886,7 +4886,7 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                         log(`Message not found - ID: ${validId}, JID: ${validJid}`)
                         notFoundCache.set(nfKey1, true)
                         // WAB-815: a refused pair rejects this JID only; the message stays findable under its own JID
-                        if (!refusedPair) notFoundCache.set(nfKey2, true)
+                        if (!unverifiedPair) notFoundCache.set(nfKey2, true)
                         return null
                     }
                 
@@ -6077,6 +6077,8 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                             // WAB-859: LID addresses are moved to the phone jid only from trusted message
                             // evidence with a valid phone. Old rows are re-keyed after the new message is saved.
                             let rekey: { lid: string; phone: string } | null = null
+                            // WAB-815: the pair this handler already tried to store, so upsertMessage does not try it again
+                            let attempted: { lid: string; phone: string } | null = null
                             const adoptPhone = (lid: string, phone: string) => {
                                 msg.key.remoteJid = phone
                                 ;(msg.key as any).remoteJidAlt = lid
@@ -6111,14 +6113,17 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                                     const outcome = await storeMappingBestEffort(identity.lid, identity.phone, isFromMe ? undefined : (msg.pushName || msg.verifiedBizName))
                                     // The event payload (lidDebug, afterStore hooks) matches the stored key.
                                     adoptPhone(identity.lid, identity.phone)
-                                    if (outcome !== 'kept') rekey = identity
+                                    attempted = identity
+                                    // WAB-815: older rows move only when the store now gives the LID to this phone
+                                    if (outcome === 'stored') rekey = identity
                                 }
                                 // LEGACY Pattern 1: FromMe=false with LID remoteJid and phone number in senderPn
                                 else if (!isFromMe && remoteJid && lidHandler.isLidFormat(remoteJid) && senderPhone) {
                                     log(`[LID] Legacy Pattern 1: FromMe=false, LID remoteJid with phone in senderPn`)
                                     const outcome = await storeMappingBestEffort(remoteJid, senderPhone, msg.pushName || msg.verifiedBizName)
                                     adoptPhone(remoteJid, senderPhone)
-                                    if (outcome !== 'kept') rekey = { lid: remoteJid, phone: senderPhone }
+                                    attempted = { lid: remoteJid, phone: senderPhone }
+                                    if (outcome === 'stored') rekey = attempted
                                 }
                                 // LEGACY Pattern 2: FromMe=true with LID remoteJid (both remoteJid and senderPn are LID)
                                 else if (isFromMe && remoteJid && lidHandler.isLidFormat(remoteJid)) {
@@ -6135,7 +6140,8 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
                                         if (phoneNumber) {
                                             log(`[LID] Reverse lookup found a valid phone`)
                                             // Outgoing message: do not persist pushName (it's our own)
-                                            if ((await storeMappingBestEffort(remoteJid, phoneNumber)) !== 'kept') rekey = { lid: remoteJid, phone: phoneNumber }
+                                            attempted = { lid: remoteJid, phone: phoneNumber }
+                                            if ((await storeMappingBestEffort(remoteJid, phoneNumber)) === 'stored') rekey = attempted
                                         }
                                     }
                                     
@@ -6274,7 +6280,7 @@ export const makeEnhancedMongoDBStore = async (config: EnhancedMongoDBStoreConfi
 
                             // Store the message with normalized JID
                             if (jid) {
-                                if (rekey) handlerStoredMapping.set(msg, `${rekey.lid}|${rekey.phone}`)
+                                if (attempted) handlerStoredMapping.set(msg, `${attempted.lid}|${attempted.phone}`)
                                 try {
                                     await storeImpl.upsertMessage(jid, msg)
                                 } finally {

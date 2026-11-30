@@ -326,25 +326,27 @@ export class LidHandler {
 
     /**
      * WAB-815: the contacts backfill of lidMappings (insert only, never replaces a row) under the same phone rule as a
-     * write: a phone that holds another LID gets no row. It takes no lock, because a lookup must not wait for a write in
-     * progress (WAB-1275). shortcut: a race with a write for the same phone can still add a second row; the backend
-     * analytics excludes such a contact. Upgrade to an atomic per-phone claim if duplicates keep appearing.
+     * write: a phone that holds another LID gets no row. The check and the insert run under the phone lock, so a write of
+     * this handler for the same phone cannot slip between them. It takes no LID lock: the unique LID index covers a LID
+     * race, and a lookup of one phone never waits for a write that moves a LID to another phone (WAB-1275).
      */
     private async backfillMappingFromContact(lid: string, phoneNumber: string, label: string): Promise<void> {
         const mappings = this.lidMappingsCollection
         if (!mappings) return
         const instanceId = this.instanceId
         try {
-            if (await this.phoneHoldsOtherLid(phoneNumber, lid)) {
-                reportBurst(LidHandler.KEPT_LABEL, 'phone')
-                return
-            }
-            const now = new Date()
-            await mappings.updateOne(
-                { instanceId, lid },
-                { $setOnInsert: { instanceId, lid, phoneNumber, firstSeen: now, updatedAt: now } },
-                { upsert: true }
-            )
+            await this.withPhoneLock(canonicalPhoneJid(phoneNumber) ?? phoneNumber, async () => {
+                if (await this.phoneHoldsOtherLid(phoneNumber, lid)) {
+                    reportBurst(LidHandler.KEPT_LABEL, 'phone')
+                    return
+                }
+                const now = new Date()
+                await mappings.updateOne(
+                    { instanceId, lid },
+                    { $setOnInsert: { instanceId, lid, phoneNumber, firstSeen: now, updatedAt: now } },
+                    { upsert: true }
+                )
+            })
         } catch (err) {
             console.debug(`[LidHandler] Failed to backfill lidMappings from contacts${label}:`, (err as any)?.message)
         }

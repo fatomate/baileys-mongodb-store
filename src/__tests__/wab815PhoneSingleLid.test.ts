@@ -253,6 +253,70 @@ describe('WAB-815 racing writers of one handler leave exactly one LID for a phon
     })
 })
 
+// Herdr review round 1 (R1-1, R1-2, R1-4).
+describe('WAB-815 review round 1', () => {
+    test('R1-1: a contacts backfill paused after its check and a write of the same handler leave one LID', async () => {
+        const instanceId = newInstance()
+        // A legacy contact under a device-qualified phone id, with no mapping yet.
+        await contacts().insertOne({ instanceId, id: '60123458011:3@s.whatsapp.net', lid: L1 })
+        const lid = await handler(instanceId)
+        const target = (lid as any).lidMappingsCollection
+        const original = target.updateOne.bind(target)
+        let paused = false
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        let reached!: () => void
+        const atGate = new Promise<void>((resolve) => { reached = resolve })
+        jest.spyOn(target, 'updateOne').mockImplementation((async (filter: any, update: any, options?: any) => {
+            if (update?.$setOnInsert && !update.$set && filter?.lid === L1 && !paused) { paused = true; reached(); await gate }
+            return original(filter, update, options)
+        }) as any)
+        const lookup = lid.getPhoneNumberFromLid(L1)
+        await Promise.race([atGate, lookup])
+        expect(paused).toBe(true)
+        const write = lid.storeLidMapping(L2, P)
+        await new Promise((r) => setTimeout(r, 200))
+        release()
+        await Promise.all([lookup, write])
+        expect(await lidsOf(instanceId)).toHaveLength(1)
+    })
+
+    test('R1-2: a failed mapping write re-keys no older row of a trusted message pair', async () => {
+        const instanceId = newInstance()
+        await messages().insertOne({ instanceId, jid: L2, key: { id: 'old2', remoteJid: L2, fromMe: false }, message: { conversation: 'old' }, messageTimestamp: S })
+        const { ev } = await make(instanceId)
+        jest.spyOn(LidHandler.prototype, 'storeLidMapping').mockResolvedValue('failed')
+        ev.emit('messages.upsert', { type: 'notify', messages: [liveMessage('m3', { remoteJid: P, remoteJidAlt: L2, addressingMode: 'pn' })] })
+        expect(await waitFor(async () => !!(await messages().findOne({ instanceId, 'key.id': 'm3' })))).toBe(true)
+        await settle()
+        expect((await messages().findOne({ instanceId, 'key.id': 'm3' }))?.key.remoteJid).toBe(P)
+        expect((await messages().findOne({ instanceId, 'key.id': 'old2' }))?.key.remoteJid).toBe(L2)
+    })
+
+    test('R1-2: getMessage serves no message across JIDs when the mapping write fails, and caches no id-only miss', async () => {
+        const instanceId = newInstance()
+        await messages().insertOne({ instanceId, jid: L2, key: { id: 'g2', remoteJid: L2, fromMe: false }, message: { conversation: 'x' }, messageTimestamp: S })
+        const { store } = await make(instanceId)
+        const spy = jest.spyOn(LidHandler.prototype, 'storeLidMapping').mockResolvedValue('failed')
+        expect(await store.getMessage(P, 'g2')).toBeFalsy()
+        spy.mockRestore()
+        expect((await messages().findOne({ instanceId, 'key.id': 'g2' }))?.key.remoteJid).toBe(L2)
+        expect((await store.getMessage(L2, 'g2'))?.key?.id).toBe('g2')
+    })
+
+    test('R1-4: a refused trusted message pair is written once per message event', async () => {
+        const instanceId = newInstance()
+        await holdL1(instanceId)
+        const { ev } = await make(instanceId)
+        const spy = jest.spyOn(LidHandler.prototype, 'storeLidMapping')
+        ev.emit('messages.upsert', { type: 'notify', messages: [liveMessage('m4', { remoteJid: P, remoteJidAlt: L2, addressingMode: 'pn' })] })
+        expect(await waitFor(async () => !!(await messages().findOne({ instanceId, 'key.id': 'm4' })))).toBe(true)
+        await settle()
+        expect(spy.mock.calls.filter(([lidArg, phoneArg]) => lidArg === L2 && phoneArg === P)).toHaveLength(1)
+        expect(await lidsOf(instanceId)).toEqual([L1])
+    })
+})
+
 describe('WAB-815 keeps the existing ownership behavior', () => {
     test('lid-mapping.update still moves a LID from its owner to a phone that holds no LID', async () => {
         const instanceId = newInstance()
