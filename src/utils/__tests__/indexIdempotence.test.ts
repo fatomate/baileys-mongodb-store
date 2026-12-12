@@ -38,12 +38,17 @@ describe('Index Creation Idempotence Property Tests', () => {
             jest.clearAllMocks()
         })
 
-        test('should identify missing index when collection has no indexes', async () => {
-            // Property: When no indexes exist, the media fileHash index should be identified as missing
+        test('should identify missing index when collection has only unrelated indexes', async () => {
+            // Property: When unrelated indexes exist without media fileHash, media fileHash is always identified as missing
+            const unrelatedIndexArb = fc.record({
+                key: fc.constantFrom({ instanceId: 1, jid: 1 }, { updatedAt: 1 }, { messageTimestamp: -1 }),
+                name: fc.stringMatching(/^idx_[a-z0-9]{1,8}$/),
+            })
             await fc.assert(
                 fc.asyncProperty(
-                    fc.constant([{ key: { _id: 1 }, name: '_id_' }] as any[]), // Only default _id index
-                    async (existingIndexes: any[]) => {
+                    fc.array(unrelatedIndexArb, { minLength: 0, maxLength: 4 }),
+                    async (unrelatedIndexes) => {
+                        const existingIndexes: any[] = [{ key: { _id: 1 }, name: '_id_' }, ...unrelatedIndexes]
                         const missingIndexes = findMissingIndexes(existingIndexes, [mediaFileHashIndex])
                         
                         // The media fileHash index should be in the missing list
@@ -53,26 +58,32 @@ describe('Index Creation Idempotence Property Tests', () => {
                         expect(missingIndexes[0].options).toEqual({ sparse: true })
                     }
                 ),
-                { numRuns: 100 }
+                { seed: 163603, numRuns: 100 }
             )
         })
 
-        test('should not identify index as missing when it already exists', async () => {
-            // Property: When the index already exists with correct spec, it should not be identified as missing
+        test('should not identify index as missing when it already exists alongside unrelated indexes', async () => {
+            // Property: Regardless of unrelated indexes, an already-present media fileHash index is never reported missing
+            const unrelatedIndexArb = fc.record({
+                key: fc.constantFrom({ instanceId: 1, jid: 1 }, { updatedAt: 1 }, { messageTimestamp: -1 }),
+                name: fc.stringMatching(/^idx_[a-z0-9]{1,8}$/),
+            })
             await fc.assert(
                 fc.asyncProperty(
-                    fc.constant([
-                        { key: { _id: 1 }, name: '_id_' },
-                        { key: { 'mediaInfo.fileHash': 1 }, name: 'messages_media_fileHash', sparse: true }
-                    ] as any[]),
-                    async (existingIndexes: any[]) => {
+                    fc.array(unrelatedIndexArb, { minLength: 0, maxLength: 4 }),
+                    async (unrelatedIndexes) => {
+                        const existingIndexes: any[] = [
+                            { key: { _id: 1 }, name: '_id_' },
+                            ...unrelatedIndexes,
+                            { key: { 'mediaInfo.fileHash': 1 }, name: 'messages_media_fileHash', sparse: true },
+                        ]
                         const missingIndexes = findMissingIndexes(existingIndexes, [mediaFileHashIndex])
                         
                         // The media fileHash index should NOT be in the missing list
                         expect(missingIndexes).toHaveLength(0)
                     }
                 ),
-                { numRuns: 100 }
+                { seed: 163604, numRuns: 100 }
             )
         })
 
