@@ -1,4 +1,6 @@
+/// <reference types="jest" />
 import {
+    safeValidateJID,
     validateJID,
     validateMessageId,
     validateInstanceId,
@@ -19,6 +21,29 @@ import {
 
 describe('Security Utilities', () => {
     describe('JID Validation', () => {
+        describe('safeValidateJID', () => {
+            afterEach(() => { jest.restoreAllMocks() })
+
+            test('keeps numeric newsletters quiet without expanding strict validation', () => {
+                const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+                for (let i = 0; i < 100; i++) {
+                    expect(safeValidateJID(' 1@newsletter ')).toBe('1@newsletter')
+                }
+                expect(safeValidateJID('23@newsletter')).toBe('23@newsletter')
+                expect(isValidJID('1@newsletter')).toBe(false)
+                expect(() => validateJID('1@newsletter')).toThrow(ValidationError)
+                expect(warn).not.toHaveBeenCalled()
+            })
+
+            test.each(['bad', '@newsletter', 'a@newsletter', '1:2@newsletter', '1@newsletter.extra'])(
+                'still warns and returns %s', jid => {
+                    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+                    expect(safeValidateJID(jid)).toBe(jid)
+                    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Invalid JID format'))
+                }
+            )
+        })
+
         describe('isValidJID', () => {
             // Valid JIDs
             test('should accept valid WhatsApp user JID', () => {
