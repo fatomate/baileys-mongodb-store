@@ -1,3 +1,4 @@
+/// <reference types="jest" />
 // WAB-1324 acceptance: a history sync must not start one upsert per message at once.
 // The handler ran Promise.all over every message of the merged batch, so a 150k-message
 // history put 150k deep clones and MongoDB operations in flight and the engine ran out of heap.
@@ -74,6 +75,31 @@ it(`stores every message of a 1,000-message history with at most ${DEFAULT_LIMIT
         expect(await waitForCount(instanceId, 1000)).toBe(1000)
         expect(counter.max).toBeGreaterThan(0)
         expect(counter.max).toBeLessThanOrEqual(DEFAULT_LIMIT)
+    } finally {
+        store.unbind()
+        await store.close()
+    }
+})
+
+it('stores mixed newsletter history under the original keys without JID warnings', async () => {
+    const instanceId = 'inst-wab2023'
+    const store = await makeEnhancedMongoDBStore({ ...baseStoreConfig(h.uri), instanceId })
+    const ev = new EventEmitter()
+    try {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+        store.bind(ev)
+        const jids = [JID, '1@newsletter', '1@newsletter', '2@g.us', '3@lid', '4@broadcast']
+        const batch = jids.map((remoteJid, i) => {
+            const msg = historyMessage(`mixed${i}`)
+            return { ...msg, key: { ...msg.key, remoteJid } }
+        })
+        ev.emit('messaging-history.set', { chats: [], contacts: [], messages: batch, isLatest: false })
+
+        expect(await waitForCount(instanceId, batch.length)).toBe(batch.length)
+        for (const [i, jid] of jids.entries()) {
+            expect(await messages(h).countDocuments({ instanceId, jid, 'key.id': `mixed${i}` })).toBe(1)
+        }
+        expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Invalid JID format'))
     } finally {
         store.unbind()
         await store.close()

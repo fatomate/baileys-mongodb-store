@@ -291,7 +291,9 @@ export const safeValidateJID = (jid: string): string => {
         if (isValidJID(normalized)) {
             return normalized
         }
-        console.warn(`Invalid JID format (processing anyway): ${trimmedJid?.substring(0, 30)}`)
+        if (!/^[0-9]+@newsletter$/.test(trimmedJid)) {
+            console.warn(`Invalid JID format (processing anyway): ${trimmedJid?.substring(0, 30)}`)
+        }
     }
     return trimmedJid || ''
 }
